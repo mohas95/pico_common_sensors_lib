@@ -1,179 +1,136 @@
 #pragma once
+// DFRobot Gravity analog EC (conductivity) sensor — voltage-to-EC conversion
+// and calibration with 1.413 mS/cm and 12.88 mS/cm buffers, stored in flash.
+// Output is in mS/cm, compensated to 25 C.
+//
+// This class does the maths only; read the voltage with AnalogSensor and pass
+// it in millivolts (see the README example).
+
+#include <cmath>
 #include <cstdint>
-#include <cstring>
-#include <cctype>
 #include <cstdio>
-#include <stdio.h>
 
 #include "DFRobot_AnalogSensor.h"
-#include "pico/stdlib.h"
-#include "hardware/flash.h"
-#include "hardware/sync.h"
-
-
-#define EC_FLASH_OFFSET (PICO_FLASH_SIZE_BYTES - 18 * FLASH_SECTOR_SIZE) //validate that this does not conflict with other library flash storage
-#define EC_MAGIC 0x45434341  // "ECCA"
-
-#define EC_RES2 820.0f
-#define EC_REF 200.0f
-
-struct ECCalibrationData {
-    uint32_t magic;
-    float k_value_low;
-    float k_value_high;
-    uint32_t checksum;
-};
+#include "CalibrationStore.h"
 
 class DFR_EC_Analog : public DFR_AnalogSensor {
-    public:
-        DFR_EC_Analog(bool clear_cal = false, const char* label="EC") : raw_ec_(0.0f),
-                                                                        ec_value_(0.0f),
-                                                                        k_value_(1.0f),
-                                                                        k_value_low_(1.0f),
-                                                                        k_value_high_(1.0f),
-                                                                        label_(label){
-            if (clear_cal){
-                clear_cal_();
-            }                                                                                                                                                                                    
+public:
+    static constexpr float RES2 = 820.0f;
+    static constexpr float ECREF = 200.0f;
+
+    // clear_cal: erase the stored calibration when begin() runs.
+    // slot: 0-3, lets several EC probes keep separate calibrations.
+    DFR_EC_Analog(bool clear_cal = false, const char *label = "EC", uint8_t slot = 0)
+        : label_(label), slot_(slot < pcs_flash::MAX_SLOTS ? slot : 0), clear_on_begin_(clear_cal) {}
+
+    // Load the stored calibration (or defaults). Call once, after stdio_init_all().
+    void begin() {
+        if (clear_on_begin_) clearCalibration();
+        if (!loadCalibration_()) {
+            k_value_low_ = 1.0f;
+            k_value_high_ = 1.0f;
+            printf("%s: no stored calibration, using defaults K_low %.4f, K_high %.4f\n",
+                   label_, k_value_low_, k_value_high_);
         }
+        k_value_ = k_value_low_;
+    }
 
-        void begin(){
-            if (!loadCalibration_()) {
-                k_value_low_ = 1.0f;
-                k_value_high_ = 1.0f;
-                printf("%s failed to load. using defaults k_low: %.4f, k_high: %.4f\n", label_, k_value_low_, k_value_high_);
+    // Convert a probe voltage to EC in mS/cm at 25 C.
+    float readEC(float voltage_mv, float temperature_c = 25.0f) {
+        raw_ec_ = 1000.0f * voltage_mv / RES2 / ECREF;
 
-                // saveCalibration_();
-            }
-
+        // Pick the low- or high-range K value, with hysteresis between 2.0 and 2.5 mS/cm.
+        const float value_temp = raw_ec_ * k_value_;
+        if (value_temp > 2.5f) {
+            k_value_ = k_value_high_;
+        } else if (value_temp < 2.0f) {
             k_value_ = k_value_low_;
-
         }
 
-        float readEC(float voltage_mv, float temperature_c = 25.0f){
-            raw_ec_ = 1000.0f * voltage_mv / EC_RES2 / EC_REF;
-            
-            float value_temp = raw_ec_ * k_value_;
+        ec_value_ = raw_ec_ * k_value_ / (1.0f + 0.0185f * (temperature_c - 25.0f));
+        return ec_value_;
+    }
 
-            if (value_temp>2.5f){
-                k_value_ = k_value_high_;
-            } else if (value_temp<2.0f){
-                k_value_ = k_value_low_;
-            }
+    // Recognise a 1.413 or 12.88 mS/cm buffer and store the matching K value.
+    bool calibrate(float voltage_mv, float temperature_c = 25.0f) override {
+        raw_ec_ = 1000.0f * voltage_mv / RES2 / ECREF;
 
-            value_temp = raw_ec_*k_value_;
-            ec_value_ = value_temp / (1.0f + 0.0185f * (temperature_c - 25.0f));
-
-            return ec_value_;
-            
+        const bool low = raw_ec_ > 0.9f && raw_ec_ < 1.9f;
+        const bool high = raw_ec_ > 9.0f && raw_ec_ < 16.8f;
+        if (!low && !high) {
+            printf("%s: calibration failed, raw EC %.3f is not a 1.413 or 12.88 buffer\n", label_, raw_ec_);
+            return false;
         }
 
-        bool calibrate(float voltage_mv, float temperature_c = 25.0f) override{
+        const float solution = low ? 1.413f : 12.88f;
+        const float comp_solution = solution * (1.0f + 0.0185f * (temperature_c - 25.0f));
+        const float k = RES2 * ECREF * comp_solution / 1000.0f / voltage_mv;
 
-            raw_ec_ = 1000.0f * voltage_mv / EC_RES2 / EC_REF;
-
-            float comp_ec_solution = 0.0f;
-
-            if (raw_ec_ > 0.9f && raw_ec_ < 1.9f) {
-                // 1413 us/cm = 1.413 ms/cm
-                comp_ec_solution = 1.413f * (1.0f + 0.0185f * (temperature_c - 25.0f));
-            } else if (raw_ec_ > 9.0f && raw_ec_ < 16.8f) {
-                // 12.88 ms/cm
-                comp_ec_solution = 12.88f * (1.0f + 0.0185f * (temperature_c - 25.0f));
-            } else {
-                printf("%s: calibration failed. Raw EC %.3f not recognized.\n", label_, raw_ec_);
-                return false;
-            }
-
-            float k_temp = EC_RES2 * EC_REF * comp_ec_solution / 1000.0f / voltage_mv;
-
-            if (k_temp < 0.5f || k_temp > 1.5f) {
-                printf("%s: calibration failed. K %.4f out of range.\n", label_, k_temp);
-                return false;
-            }
-
-            if (raw_ec_ > 0.9f && raw_ec_ < 1.9f) {
-                k_value_low_ = k_temp;
-                printf("%s: low calibration saved. K_low: %.4f\n", label_, k_value_low_);
-            } else {
-                k_value_high_ = k_temp;
-                printf("%s: high calibration saved. K_high: %.4f\n", label_, k_value_high_);
-            }
-
-            saveCalibration_();
-            return true;
+        if (k < 0.5f || k > 1.5f) {
+            printf("%s: calibration failed, K %.4f out of range (0.5-1.5)\n", label_, k);
+            return false;
         }
 
-        float kLow() const {return k_value_low_;}
-        float kHigh() const {return k_value_high_;}
-        const char* label() const override{ return label_;}
-        
-    private:
-        float raw_ec_; 
-        float k_value_;
-        float k_value_low_;
-        float k_value_high_;
-        float ec_value_;
-        const char* label_;
-
-        uint32_t checksum_(const ECCalibrationData& data){
-            const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&data);
-            uint32_t sum = 0;
-
-            for (size_t i = 0; i < sizeof(ECCalibrationData) - sizeof(uint32_t); i++) {
-                sum += bytes[i];
-            }
-
-            return sum;
+        if (low) {
+            k_value_low_ = k;
+        } else {
+            k_value_high_ = k;
         }
-        
-        bool loadCalibration_() {
-            const ECCalibrationData* stored =
-                reinterpret_cast<const ECCalibrationData*>(XIP_BASE + EC_FLASH_OFFSET);
+        const bool ok = saveCalibration_();
+        printf("%s: %s calibration %s, K %.4f\n", label_, low ? "low" : "high", ok ? "saved" : "NOT saved", k);
+        return ok;
+    }
 
-            if (stored->magic != EC_MAGIC) {
-                return false;
-            }
+    // Erase the stored calibration and go back to defaults.
+    bool clearCalibration() {
+        k_value_low_ = k_value_high_ = k_value_ = 1.0f;
+        const bool ok = pcs_flash::erase(flashOffset());
+        printf("%s: calibration %s\n", label_, ok ? "cleared" : "clear FAILED");
+        return ok;
+    }
 
-            if (stored->checksum != checksum_(*stored)) {
-                return false;
-            }
+    float kLow() const { return k_value_low_; }
+    float kHigh() const { return k_value_high_; }
+    float ecValue() const { return ec_value_; }
+    const char *label() const override { return label_; }
+    uint8_t slot() const { return slot_; }
+    uint32_t flashOffset() const {
+        return pcs_flash::sectorFromEnd(pcs_flash::FIRST_SECTOR_FROM_END + 1u + 2u * slot_);
+    }
 
-            k_value_low_ = stored->k_value_low;
-            k_value_high_ = stored->k_value_high;
+private:
+    // Stored record; layout unchanged from v0.1.
+    struct Record {
+        uint32_t magic;
+        float k_value_low;
+        float k_value_high;
+        uint32_t checksum;
+    };
+    static constexpr uint32_t MAGIC = 0x45434341;  // "ECCA"
 
-            printf("%s calibration loaded. k_low: %.4f, k_high: %.4f\n", label_, k_value_low_, k_value_high_);
+    bool loadCalibration_() {
+        Record r;
+        pcs_flash::read(flashOffset(), &r, sizeof(r));
+        if (r.magic != MAGIC || r.checksum != pcs_flash::checksum(r)) return false;
+        k_value_low_ = r.k_value_low;
+        k_value_high_ = r.k_value_high;
+        printf("%s: calibration loaded, K_low %.4f, K_high %.4f\n", label_, k_value_low_, k_value_high_);
+        return true;
+    }
 
+    bool saveCalibration_() {
+        Record r{MAGIC, k_value_low_, k_value_high_, 0};
+        r.checksum = pcs_flash::checksum(r);
+        return pcs_flash::write(flashOffset(), &r, sizeof(r));
+    }
 
-            return true;
-        }
- 
-        void saveCalibration_() {
-            ECCalibrationData data;
-            data.magic = EC_MAGIC;
-            data.k_value_low = k_value_low_;
-            data.k_value_high = k_value_high_;
-            data.checksum = checksum_(data);
+    const char *label_;
+    uint8_t slot_;
+    bool clear_on_begin_;
 
-            uint8_t buffer[FLASH_SECTOR_SIZE];
-            memset(buffer, 0xFF, FLASH_SECTOR_SIZE);
-            memcpy(buffer, &data, sizeof(data));
-
-            uint32_t interrupts = save_and_disable_interrupts();
-
-            flash_range_erase(EC_FLASH_OFFSET, FLASH_SECTOR_SIZE);
-            flash_range_program(EC_FLASH_OFFSET, buffer, FLASH_SECTOR_SIZE);
-
-            restore_interrupts(interrupts);
-            printf("%s: calibration saved to flash. k_low: %.4f, k_high: %.4f\n", label_, k_value_low_, k_value_high_);
-
-        }
-
-        void clear_cal_() {
-            uint32_t interrupts = save_and_disable_interrupts();
-            flash_range_erase(EC_FLASH_OFFSET, FLASH_SECTOR_SIZE);
-            restore_interrupts(interrupts);
-            printf("%s: calibration cleared from flash.\n", label_);
-        }
-
+    float raw_ec_ = 0.0f;
+    float k_value_ = 1.0f;
+    float k_value_low_ = 1.0f;
+    float k_value_high_ = 1.0f;
+    float ec_value_ = NAN;
 };

@@ -1,38 +1,39 @@
 #pragma once
+// Base class for I2C sensors that use the request -> wait -> collect pattern.
+// All bus transfers have a timeout, so a disconnected sensor or a stuck bus
+// produces a failed reading instead of freezing the program.
+
+#include <cstddef>
+#include <cstdint>
+
 #include "hardware/i2c.h"
-#include <map>
-#include <string>
+#include "Sensor.h"
 
-class I2CSensor {
-    protected:
-        i2c_inst_t* bus_;
-        uint8_t addr_;
-        uint16_t read_delay_ms_;
-        uint16_t sample_rate_ms_;
-        uint64_t last_read_request_;
-        uint64_t last_time_since_ready_;
-        bool read_ready_;
+class I2CSensor : public PollingSensor {
+public:
+    I2CSensor(i2c_inst_t *bus, uint8_t addr, uint32_t read_delay_ms, uint32_t sample_rate_ms,
+              uint32_t transfer_timeout_us = 50000)
+        : PollingSensor(read_delay_ms, sample_rate_ms),
+          bus_(bus), addr_(addr), transfer_timeout_us_(transfer_timeout_us) {}
 
-    public:
-        I2CSensor(i2c_inst_t* bus, uint8_t addr, uint16_t read_delay_ms, uint16_t sample_rate_ms) : bus_(bus), addr_(addr), read_delay_ms_(read_delay_ms), sample_rate_ms_(sample_rate_ms) {}
-        
+    i2c_inst_t *bus() const { return bus_; }
+    uint8_t address() const { return addr_; }
 
-        virtual ~I2CSensor() = default;
-        virtual void init() = 0;
-        virtual bool read() = 0;
-        virtual bool query_read_cmd() = 0;
-        virtual bool load_read_resp() = 0;
-        virtual std::map<std::string, float> getData() = 0;
+protected:
+    // true only if every byte was transferred.
+    bool writeBytes(const uint8_t *data, size_t len, bool nostop = false) {
+        int n = i2c_write_timeout_us(bus_, addr_, data, len, nostop, transfer_timeout_us_);
+        return n == (int)len;
+    }
 
-        int writeBytes(const uint8_t *data, size_t len, bool nostop=false) {
-            return i2c_write_blocking(bus_, addr_, data, len, nostop);
-        }
+    // Returns the number of bytes read, or a negative PICO_ERROR_* code.
+    int readBytesRaw(uint8_t *data, size_t len) {
+        return i2c_read_timeout_us(bus_, addr_, data, len, false, transfer_timeout_us_);
+    }
 
-        int readBytes(uint8_t *data, size_t len) {
-            return i2c_read_blocking(bus_, addr_, data, len, false);
-        }
+    bool readBytes(uint8_t *data, size_t len) { return readBytesRaw(data, len) == (int)len; }
 
-        i2c_inst_t *bus() const { return bus_; }
-        uint8_t address() const { return addr_; }
-
+    i2c_inst_t *bus_;
+    uint8_t addr_;
+    uint32_t transfer_timeout_us_;
 };

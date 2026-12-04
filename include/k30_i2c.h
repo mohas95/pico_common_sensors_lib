@@ -1,76 +1,91 @@
 #pragma once
-#include "i2cSensor.h"
-#include <stdio.h>
-#include <cmath>
+// SenseAir K30 CO2 sensor (I2C), per SenseAir's "I2C communication guide
+// K20/K21/K22/K30" and CO2Meter application note AN102.
+//
+// Request : 0x22 0x00 0x08 0x2A
+//           0x22 = ReadRAM (high nibble 2) of 2 bytes (low nibble 2),
+//           0x0008 = RAM address of the CO2 value, 0x2A = checksum (sum of the 3 bytes).
+// Response: [status, value MSB, value LSB, checksum]
+//           status 0x21 = ReadRAM complete (0x20 = incomplete),
+//           value is a SIGNED 16-bit integer (ppm),
+//           checksum = low byte of status + MSB + LSB.
+//
+// Bus rules from the guide:
+//   * max 100 kHz I2C clock (call i2c_init(bus, 100 * 1000))
+//   * wait 1-20 ms between request and response
+//   * the sensor may NACK while busy measuring: not an error, retry
+//   * the sensor may hold SCL (clock stretching) for up to 120 ms
+//
+// Power: the K30 draws 300+ mA peaks while sampling; give it a supply that can
+// deliver that (an underpowered sensor gives erratic readings).
 
+#include <cstdio>
+#include "i2cSensor.h"
 
 class K30 : public I2CSensor {
-    public:
-        K30(i2c_inst_t* bus, uint8_t addr=0x68, uint16_t read_delay_ms=10, uint16_t sample_rate_ms =1000 ) : I2CSensor(bus, addr, read_delay_ms, sample_rate_ms){}
-        void init() override{
-            last_read_request_ = time_us_64();
+public:
+    static constexpr const char *KEY_CO2 = "co2_ppm";
+
+    K30(i2c_inst_t *bus, uint8_t addr = 0x68, uint32_t read_delay_ms = 20, uint32_t sample_rate_ms = 1000)
+        : I2CSensor(bus, addr, read_delay_ms, sample_rate_ms, /*transfer_timeout_us=*/150000) {
+        declareKey(KEY_CO2);
+        setRetryPolicy(3, 50);
+    }
+
+    void init() override { resetSchedule(); }
+
+    float co2() const { return co2_; }
+
+    enum class Decode { Ok, Incomplete, BadChecksum, BadStatus };
+
+    // Decode a 4-byte ReadRAM response.
+    static Decode decode(const uint8_t d[4], float &co2_out) {
+        if ((d[0] & 0xF0) != 0x20) return Decode::BadStatus;           // not a ReadRAM reply
+        if ((d[0] & 0x01) == 0) return Decode::Incomplete;             // 0x20: not finished
+        if ((uint8_t)(d[0] + d[1] + d[2]) != d[3]) return Decode::BadChecksum;
+        co2_out = (float)(int16_t)((d[1] << 8) | d[2]);                // signed per the guide
+        return Decode::Ok;
+    }
+
+protected:
+    bool startMeasurement() override {
+        static const uint8_t cmd[4] = {0x22, 0x00, 0x08, 0x2A};
+        if (!writeBytes(cmd, 4)) {
+            retryLater();                       // NACK while busy is normal for the K30
+            return false;
         }
-        
-        // bool read() override{
-        //     query_read_cmd();
-        //     if(read_ready_){
-        //         bool resp = load_read_resp();
-        //         return resp;
-        //     }
-        //     return false;
-        // }
+        return true;
+    }
 
-        bool read() override{  //test to see if this pattern is better
-            if(!read_ready_){
-                query_read_cmd();
-                return false;
-            }
-             
-            return load_read_resp();
-            
+    bool collectMeasurement() override {
+        uint8_t d[4];
+        if (!readBytes(d, 4)) {
+            retryLater();                       // busy (NACK) or clock-stretch timeout
+            printf("[K30] no response, retrying\n");
+            co2_ = NAN;
+            return false;
         }
-
-        bool query_read_cmd() override{
-            uint64_t now = time_us_64();
-
-            if(now - last_read_request_ < sample_rate_ms_ * 1000){
-                return false;
-            }else{
-                writeBytes(read_sensor_cmd_, 4);
-                read_ready_ = true;
-                last_read_request_ = now;
-                last_time_since_ready_ = now;
-            }
-            return true;
+        float v;
+        switch (decode(d, v)) {
+            case Decode::Ok:
+                co2_ = v;
+                setValue(KEY_CO2, co2_);
+                return true;
+            case Decode::Incomplete:
+                retryLater();
+                break;
+            case Decode::BadChecksum:
+                retryLater();                   // AN102: can be caused by a busy sensor
+                printf("[K30] checksum error %02x %02x %02x %02x\n", d[0], d[1], d[2], d[3]);
+                break;
+            case Decode::BadStatus:
+                printf("[K30] unexpected status 0x%02x\n", d[0]);
+                break;
         }
+        co2_ = NAN;
+        return false;
+    }
 
-        bool load_read_resp() override{
-            if(read_ready_ == true && (time_us_64() - last_time_since_ready_) > read_delay_ms_ * 1000){
-                read_ready_ = false;
-                uint8_t data[4];
-                int res = readBytes(data, 4);
-                if(res == 4){
-                    uint16_t co2 = (data[1] << 8) | data[2];
-                    co2_=(float)co2;
-                    all_data_["co2_ppm"] = co2_;     
-                } else{
-                    printf("Failed to read K30 sensor, res=%d\n",res);
-                    co2_=NAN;
-                    all_data_["co2_ppm"]= NAN;
-                    // return false;
-                }  
-            }else{
-                return false;
-            }
-            return true;
-        }
-
-        float co2() const { return co2_; }
-
-        std::map<std::string, float> getData() override{ return all_data_; }
-
-    private:
-        float co2_ = 0.0f;
-        uint8_t read_sensor_cmd_[4] = {0x22, 0x00, 0x08, 0x2A};
-        std::map<std::string, float> all_data_;
+private:
+    float co2_ = NAN;
 };

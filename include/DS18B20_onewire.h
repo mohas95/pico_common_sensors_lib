@@ -1,92 +1,75 @@
 #pragma once
+// Maxim DS18B20 temperature probe (1-Wire, one sensor per pin).
+// Starts a conversion, waits read_delay_ms (750 ms at the default 12-bit
+// resolution), then reads the full 9-byte scratchpad and checks its CRC.
+
+#include <cstdio>
 #include "onewireSensor.h"
-#include <map>
-#include <string>
-#include <stdio.h>
-#include <cmath>
 
+class DS18B20_onewire : public OneWireSensor {
+public:
+    static constexpr const char *KEY_TEMPERATURE = "temperature_c";
 
+    DS18B20_onewire(uint8_t ow_pin, uint32_t read_delay_ms = 750, uint32_t sample_rate_ms = 1000)
+        : OneWireSensor(ow_pin, read_delay_ms, sample_rate_ms) {
+        declareKey(KEY_TEMPERATURE);
+    }
 
+    void init() override {
+        ow_begin_();
+        resetSchedule();
+    }
 
-class DS18B20_onewire : public OneWireSensor{
+    float temp_c() const { return temp_c_; }
 
-    public:
-        DS18B20_onewire(uint8_t ow_pin, uint16_t read_delay_ms=750, uint16_t sample_rate_ms =1000) : OneWireSensor(ow_pin, read_delay_ms, sample_rate_ms){}
+    // Decode a 9-byte scratchpad. Returns false if the CRC fails, the bus read
+    // all ones (no device), or the value is the 85 C power-on reset value.
+    static bool decode(const uint8_t sp[9], float &temp_out) {
+        bool all_ff = true;
+        for (int i = 0; i < 9; i++) all_ff = all_ff && sp[i] == 0xFF;
+        if (all_ff) return false;
+        if (crc8(sp, 8) != sp[8]) return false;
 
-        void init() override {
-            last_read_request_ = time_us_64();
-            ow_release_();
+        const int16_t raw = (int16_t)((sp[1] << 8) | sp[0]);
+        if (raw == 0x0550) return false;                // 85.0 C: conversion never ran
+        temp_out = raw / 16.0f;
+        return true;
+    }
+
+protected:
+    bool startMeasurement() override {
+        if (!ow_reset_()) {
+            printf("[DS18B20] not found on GPIO %u\n", ow_pin_);
+            return false;
         }
+        ow_write_byte_(0xCC);   // Skip ROM (single sensor on the bus)
+        ow_write_byte_(0x44);   // Convert T
+        return true;
+    }
 
-        bool read() override{
-            if(!read_ready_){
-                query_read_cmd();
-                return false;
-            }
-             
-            return load_read_resp();
-            
+    bool collectMeasurement() override {
+        if (!ow_reset_()) {
+            printf("[DS18B20] lost on GPIO %u\n", ow_pin_);
+            temp_c_ = NAN;
+            return false;
         }
+        ow_write_byte_(0xCC);   // Skip ROM
+        ow_write_byte_(0xBE);   // Read scratchpad
 
-        bool query_read_cmd() override{
-            uint64_t now = time_us_64();
+        uint8_t sp[9];
+        for (int i = 0; i < 9; i++) sp[i] = ow_read_byte_();
 
-            if(now - last_read_request_ < sample_rate_ms_ * 1000){
-                return false;
-            }else{
-
-                if (!ow_reset_()) {
-                    printf("DS18B20 not found\n");
-                    return false;
-                }
-
-                ow_write_byte_(0xCC); // Skip ROM, only one sensor on bus
-                ow_write_byte_(0x44); // Convert T
-
-                read_ready_ = true;
-                last_read_request_ = now;
-                last_time_since_ready_ = now;
-            }
-            return true;
+        float t;
+        if (!decode(sp, t)) {
+            printf("[DS18B20] bad scratchpad (CRC or power-on value)\n");
+            temp_c_ = NAN;
+            return false;
         }
+        temp_c_ = t;
+        setValue(KEY_TEMPERATURE, temp_c_);
+        return true;
+    }
 
-
-        bool load_read_resp() override{
-            if(read_ready_ == true && (time_us_64() - last_time_since_ready_) > read_delay_ms_ * 1000){
-                read_ready_ = false;
-
-
-                if (!ow_reset_()) {
-                    printf("DS18B20 Error\n");
-                    temp_c_=NAN;
-                    all_data_["temp_c"]= NAN;
-                    return true;
-                }
-
-                ow_write_byte_(0xCC); // Skip ROM
-                ow_write_byte_(0xBE); // Read scratchpad
-
-                uint8_t temp_lsb = ow_read_byte_();
-                uint8_t temp_msb = ow_read_byte_();
-
-                int16_t raw_temp = static_cast<int16_t>((temp_msb << 8) | temp_lsb);
-
-                temp_c_ = raw_temp / 16.0f;   
-                all_data_["temp_c"] = temp_c_;            
-
-            }else{
-                return false;
-            }
-            return true;
-        }
-
-
-        float temp_c() const { return temp_c_; }
-        std::map<std::string, float> getData() override{ return all_data_; }
-
-    private:
-        float temp_c_ = 0.0f;
-        std::map<std::string, float> all_data_;
-
-
+private:
+    float temp_c_ = NAN;
 };

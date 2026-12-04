@@ -1,63 +1,92 @@
 #pragma once
+// Generic analog sensor on one of the Pico's ADC pins.
+//
+// Every sample_rate_ms it averages `samples` ADC conversions (the RP2040/RP2350
+// ADC is noisy; averaging steadies pH/EC readings a lot), converts to volts,
+// and passes the voltage to your mapping function, which returns the values
+// to publish, e.g. {{"ph", 6.8f}, {"ph_voltage_mv", 1520.f}}.
 
-#include <functional>
 #include <cstdio>
-#include <map>
-#include <tuple>
-#include <string>
+#include <functional>
 
 #include "pico/stdlib.h"
 #include "hardware/adc.h"
+#include "Sensor.h"
 
+class AnalogSensor : public Sensor {
+public:
+    using MapFn = std::function<SensorData(float voltage_v)>;
 
+    // pin: an ADC-capable GPIO (26-29 on Pico / Pico 2; 40-47 on RP2350B boards).
+    AnalogSensor(uint8_t pin, MapFn mapFn, float vref = 3.3f, uint32_t sample_rate_ms = 500, uint8_t samples = 16)
+        : pin_(pin), vref_(vref), sample_rate_us_((uint64_t)sample_rate_ms * 1000ULL),
+          samples_(samples ? samples : 1), mapping_func_(std::move(mapFn)) {}
 
-class AnalogSensor {
-    public:
-        AnalogSensor(uint8_t adc_channel, uint8_t pin, std::function<std::map<std::string, float>(float)> mapFn, float vref =3.3f, uint32_t sample_rate_ms =500 ) : 
-                                                                            adc_channel_(adc_channel),
-                                                                            pin_(pin),
-                                                                            VREF_(vref),
-                                                                            sample_rate_ms_(sample_rate_ms),
-                                                                            mapping_func_(mapFn){}
+    // v0.1 signature (adc_channel, pin, ...). The channel is now derived from the
+    // pin; a mismatching channel is reported at init().
+    [[deprecated("use AnalogSensor(pin, mapFn, vref, sample_rate_ms, samples)")]]
+    AnalogSensor(uint8_t adc_channel, uint8_t pin, MapFn mapFn, float vref = 3.3f, uint32_t sample_rate_ms = 500)
+        : AnalogSensor(pin, std::move(mapFn), vref, sample_rate_ms) {
+        legacy_channel_ = adc_channel;
+    }
 
-        void init(){
-            adc_gpio_init(pin_);
-            last_time_since_read_= time_us_64();
+    void init() override {
+        static bool adc_ready = false;          // adc_init() once for all sensors
+        if (!adc_ready) {
+            adc_init();
+            adc_ready = true;
+        }
+        if (pin_ < ADC_BASE_PIN || pin_ >= ADC_BASE_PIN + NUM_ADC_CHANNELS - 1) {
+            printf("[Analog] GPIO %u is not an ADC pin\n", pin_);
+            valid_pin_ = false;
+            return;
+        }
+        valid_pin_ = true;
+        if (legacy_channel_ >= 0 && legacy_channel_ != (int)channel()) {
+            printf("[Analog] GPIO %u is ADC channel %u, not %d; using %u\n",
+                   pin_, channel(), legacy_channel_, channel());
+        }
+        adc_gpio_init(pin_);
+        last_read_us_ = time_us_64();
+    }
+
+    bool read() override {
+        const uint64_t now = time_us_64();
+        if (now - last_read_us_ < sample_rate_us_) return false;
+        last_read_us_ = now;
+
+        if (!valid_pin_) {
+            markFailure();
+            return true;
         }
 
-        bool read(){
-            uint64_t now = time_us_64();
-            if (now - last_time_since_read_ < sample_rate_ms_ *1000ULL){
-                return false;
-            }else{
-                adc_select_input(adc_channel_);
-                raw_ = adc_read();
-                voltage_ = (raw_ * VREF_) / (1 << 12);
+        adc_select_input(channel());
+        uint32_t sum = 0;
+        for (uint8_t i = 0; i < samples_; i++) sum += adc_read();
+        raw_ = (float)sum / samples_;
+        voltage_ = raw_ * vref_ / 4096.0f;
 
-                all_data_ =  mapping_func_(voltage_);
+        for (const auto &kv : mapping_func_(voltage_)) setValue(kv.first.c_str(), kv.second);
+        markSuccess();
+        return true;
+    }
 
-                last_time_since_read_ = now;
+    // Averaged raw ADC value (0..4095) and voltage from the last read.
+    float raw() const { return raw_; }
+    float voltage() const { return voltage_; }
+    uint8_t pin() const { return pin_; }
+    uint8_t channel() const { return (uint8_t)(pin_ - ADC_BASE_PIN); }
 
-                return true;
-            }
+private:
+    const uint8_t pin_;
+    const float vref_;
+    const uint64_t sample_rate_us_;
+    const uint8_t samples_;
+    MapFn mapping_func_;
 
-        }
-
-        const std::map<std::string, float>& getData(){return all_data_;}
-
-
-        
-    private:
-        const float VREF_;
-        const uint8_t pin_;
-        const uint8_t adc_channel_;
-        std::function<std::map<std::string, float>(float)> mapping_func_;
-        std::map<std::string, float> all_data_;
-
-        uint16_t raw_;
-        float voltage_;
-
-        uint64_t last_time_since_read_;
-        uint32_t sample_rate_ms_;
-
+    int legacy_channel_ = -1;
+    bool valid_pin_ = false;
+    float raw_ = NAN;
+    float voltage_ = NAN;
+    uint64_t last_read_us_ = 0;
 };

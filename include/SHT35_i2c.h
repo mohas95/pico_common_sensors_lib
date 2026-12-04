@@ -1,83 +1,74 @@
 #pragma once
-#include "i2cSensor.h"
-#include <stdio.h>
+// Sensirion SHT35 temperature / humidity sensor (I2C).
+// Uses single-shot, high-repeatability measurements without clock stretching
+// (command 0x2400, max 15.5 ms conversion) and verifies the CRC of both values.
 
+#include <cstdio>
+#include "i2cSensor.h"
 
 class SHT35 : public I2CSensor {
-    public:
-        SHT35(i2c_inst_t* bus, uint8_t addr=0x44, uint16_t read_delay_ms=20, uint16_t sample_rate_ms =1000 ) :  I2CSensor(bus, addr, read_delay_ms, sample_rate_ms) {}
-        void init() override{
-            last_read_request_ = time_us_64();
+public:
+    static constexpr const char *KEY_TEMPERATURE = "temperature_c";
+    static constexpr const char *KEY_HUMIDITY = "humidity_pct";
+
+    SHT35(i2c_inst_t *bus, uint8_t addr = 0x44, uint32_t read_delay_ms = 20, uint32_t sample_rate_ms = 1000)
+        : I2CSensor(bus, addr, read_delay_ms, sample_rate_ms) {
+        declareKey(KEY_TEMPERATURE);
+        declareKey(KEY_HUMIDITY);
+    }
+
+    void init() override { resetSchedule(); }
+
+    float temperature() const { return temperature_; }
+    float humidity() const { return humidity_; }
+
+    // Sensirion CRC-8: polynomial 0x31, init 0xFF.
+    static uint8_t crc8(const uint8_t *data, size_t len) {
+        uint8_t crc = 0xFF;
+        for (size_t i = 0; i < len; i++) {
+            crc ^= data[i];
+            for (int b = 0; b < 8; b++) crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x31) : (uint8_t)(crc << 1);
         }
-        
-        // bool read() override{
-        //     query_read_cmd();
-        //     if(read_ready_){
-        //         bool resp = load_read_resp();
-        //         return resp;
-        //     }
-        //     return false;
-        // }
+        return crc;
+    }
 
-        bool read() override{ //test to see if this pattern is better, ifso delete previous
-            if(!read_ready_){
-                query_read_cmd();
-                return false;
-            }
-             
-            return load_read_resp();
-            
+protected:
+    bool startMeasurement() override {
+        static const uint8_t cmd[2] = {0x24, 0x00};
+        if (!writeBytes(cmd, 2)) {
+            printf("[SHT35] no response at 0x%02x\n", addr_);
+            return false;
         }
+        return true;
+    }
 
-        bool query_read_cmd() override{
-            uint64_t now = time_us_64();
-
-            if(now - last_read_request_ < sample_rate_ms_ * 1000){
-                return false;
-            }else{
-                writeBytes(read_sensor_cmd_, 2);
-                read_ready_ = true;
-                last_read_request_ = now;
-                last_time_since_ready_ = now;
-            }
-            return true;
+    bool collectMeasurement() override {
+        uint8_t d[6];
+        if (!readBytes(d, 6)) {
+            retryLater();               // NACK = measurement not finished yet
+            printf("[SHT35] not ready, retrying\n");
+            return fail_();
         }
-
-        bool load_read_resp() override{
-
-            if(read_ready_ == true && (time_us_64() - last_time_since_ready_) > read_delay_ms_ * 1000){
-                read_ready_ = false;
-                uint8_t data[6];
-                
-                if (readBytes(data, 6) != 6) {
-                    printf("Failed to read SHT35 sensor\n");
-                    return false;
-                }
-
-                uint16_t rawTemp = (data[0] << 8) | data[1];
-                uint16_t rawHum  = (data[3] << 8) | data[4];
-
-                temperature_ = -45.0f + 175.0f * ((float)rawTemp / 65535.0f);
-                humidity_ = 100.0f * ((float)rawHum / 65535.0f);
-
-                all_data_["temperature_C"] = temperature_;
-                all_data_["humidity_%"]    = humidity_;
-            }else{
-                return false;
-            }
-
-            return true;
-
+        if (crc8(&d[0], 2) != d[2] || crc8(&d[3], 2) != d[5]) {
+            printf("[SHT35] CRC mismatch\n");
+            return fail_();
         }
+        const uint16_t raw_t = (uint16_t)((d[0] << 8) | d[1]);
+        const uint16_t raw_h = (uint16_t)((d[3] << 8) | d[4]);
+        temperature_ = -45.0f + 175.0f * ((float)raw_t / 65535.0f);
+        humidity_ = 100.0f * ((float)raw_h / 65535.0f);
+        setValue(KEY_TEMPERATURE, temperature_);
+        setValue(KEY_HUMIDITY, humidity_);
+        return true;
+    }
 
-        float temperature() const { return temperature_; }
-        float humidity() const { return humidity_; }
+private:
+    bool fail_() {
+        temperature_ = NAN;
+        humidity_ = NAN;
+        return false;
+    }
 
-        std::map<std::string, float> getData() override{ return all_data_; }
-
-    private:
-        float temperature_ = 0.0f;
-        float humidity_ = 0.0f;
-        uint8_t read_sensor_cmd_[2] = {0x24, 0x00};
-        std::map<std::string, float> all_data_;
+    float temperature_ = NAN;
+    float humidity_ = NAN;
 };
